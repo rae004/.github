@@ -11,7 +11,7 @@ name: Dependency sweep
 
 on:
   schedule:
-    - cron: "23 */2 * * *" # every two hours
+    - cron: "*/15 * * * *" # every 15 minutes
   workflow_dispatch:
     inputs:
       dry_run:
