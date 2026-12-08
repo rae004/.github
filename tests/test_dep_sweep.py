@@ -5,18 +5,25 @@ import sys
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import dep_sweep  # noqa: E402
 from dep_sweep import (  # noqa: E402
     HOLD_LABEL,
+    POLL,
+    PR_WAIT,
     REBASE_COMMENT,
     REVIEWING_LABEL,
+    RUN_LIMIT,
     bump_level,
     checks_state,
     classify,
     defang,
+    drain,
+    in_flight,
     plan,
     read_verdict,
     strip_lockfiles,
@@ -35,6 +42,7 @@ def pr(number=1, **over):
     """A green, up-to-date patch bump; `over` changes what a test is about."""
     base = {
         "number": number,
+        "url": f"https://example.test/pull/{number}",
         "title": "fix(deps): bump left-pad from 1.2.3 to 1.2.4",
         "body": "Bumps left-pad from 1.2.3 to 1.2.4.",
         "headRefName": "dependabot/npm_and_yarn/left-pad-1.2.4",
@@ -213,6 +221,100 @@ class Plan(unittest.TestCase):
     def test_only_required_checks_decide(self):
         noisy = pr(statusCheckRollup=[check("lint"), check("auto-merge", conclusion="FAILURE")])
         self.assertEqual([s for _, s, _ in plan([noisy], NOW, 3, ["lint"])], ["merge"])
+
+
+class InFlight(unittest.TestCase):
+    def test_the_rebased_pr_is_waited_on_before_the_merged_one(self):
+        rows = [(pr(1), "merge", ""), (pr(2), "rebase", ""), (pr(3), "wait", "")]
+        self.assertEqual(in_flight(rows), 2)
+
+    def test_a_lone_merge_is_waited_on(self):
+        self.assertEqual(in_flight([(pr(1), "merge", "")]), 1)
+
+    def test_a_pr_from_an_earlier_run_with_auto_merge_on(self):
+        flying = pr(4, autoMergeRequest={"mergeMethod": "SQUASH"})
+        self.assertEqual(in_flight([(pr(3), "wait", ""), (flying, "wait", "")]), 4)
+
+    def test_nothing_to_wait_on(self):
+        rows = [(pr(1), "wait", ""), (pr(2), "hold", ""), (pr(3), "agent", "")]
+        self.assertIsNone(in_flight(rows))
+
+
+class Drain(unittest.TestCase):
+    """`drain` with a fake clock: each sleep moves time forward, nothing waits."""
+
+    def setUp(self):
+        self.now = 0.0
+        self.sweeps: list[str] = []
+        self.said: list[str] = []
+        patcher = mock.patch.object(dep_sweep, "summarize", self.said.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def run_drain(self, repos, queues, merges_after=POLL):
+        """`queues` maps a repo to the PRs each pass will wait on, in order.
+        A PR counts as merged `merges_after` seconds after its pass."""
+        started: dict[tuple[str, int], float] = {}
+
+        def sweep(repo):
+            self.sweeps.append(repo)
+            number = queues[repo].pop(0) if queues[repo] else None
+            if number is not None:
+                started[(repo, number)] = self.now
+            return number, 0
+
+        def is_open(repo, number):
+            return self.now - started[(repo, number)] < merges_after
+
+        return drain(repos, sweep, is_open, lambda: self.now, self.sleep)
+
+    def test_stops_at_once_when_nothing_is_in_flight(self):
+        self.run_drain(["a", "b"], {"a": [], "b": []})
+        self.assertEqual(self.sweeps, ["a", "b"])
+        self.assertEqual(self.now, 0)
+
+    def test_moves_to_the_next_pr_once_the_one_in_flight_has_merged(self):
+        self.run_drain(["a"], {"a": [1, 2, 3]})
+        # Three passes that each put a PR in flight, and a fourth that finds none.
+        self.assertEqual(self.sweeps, ["a", "a", "a", "a"])
+        self.assertEqual(self.now, 3 * POLL)
+
+    def test_only_repos_with_a_pr_in_flight_are_swept_again(self):
+        self.run_drain(["a", "b"], {"a": [1], "b": []})
+        self.assertEqual(self.sweeps, ["a", "b", "a"])
+
+    def test_a_pr_that_does_not_merge_drops_its_repo(self):
+        self.run_drain(["a", "b"], {"a": [1, 2], "b": [7]}, merges_after=float("inf"))
+        self.assertEqual(self.sweeps, ["a", "b"])  # no second pass for either
+        self.assertLessEqual(self.now, PR_WAIT + 2 * POLL)
+        self.assertEqual(sum("stalled" in line for line in self.said), 2)
+
+    def test_starts_nothing_new_after_the_run_limit(self):
+        endless = {"a": list(range(1, 10_000))}
+        self.run_drain(["a"], endless, merges_after=10 * 60)
+        self.assertLessEqual(self.now, RUN_LIMIT + POLL)
+        self.assertLessEqual(len(self.sweeps), RUN_LIMIT // (10 * 60) + 1)
+        self.assertTrue(any("45-minute limit" in line for line in self.said))
+
+    def test_a_dry_run_is_one_pass_and_changes_nothing(self):
+        sleep = mock.Mock()
+        with (
+            mock.patch.dict("os.environ", {"DRY_RUN": "true"}, clear=False),
+            mock.patch.object(dep_sweep, "fleet_slugs", return_value=["o/r"]),
+            mock.patch.object(dep_sweep, "open_prs", return_value=[pr(1), pr(2)]) as listed,
+            mock.patch.object(dep_sweep, "required_checks", return_value=[]),
+            mock.patch.object(dep_sweep, "enable_auto_merge") as merge,
+            mock.patch.object(dep_sweep, "comment") as comment,
+            mock.patch.object(dep_sweep, "emit"),
+        ):
+            self.assertEqual(dep_sweep.triage(sleep=sleep), 0)
+        listed.assert_called_once()
+        sleep.assert_not_called()
+        merge.assert_not_called()
+        comment.assert_not_called()
 
 
 class ReadVerdict(unittest.TestCase):

@@ -31,7 +31,8 @@ jobs:
   triage:
     name: Triage
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The script stops itself after 45 minutes; this is the backstop.
+    timeout-minutes: 60
     outputs:
       matrix: ${{ steps.triage.outputs.matrix }}
       any: ${{ steps.triage.outputs.any }}

@@ -362,6 +362,14 @@ Most PRs need no judgement and are handled by the script alone:
 | Labelled `deps-hold` or `deps-reviewing` | Left alone until the label is removed |
 | Carrying a commit Dependabot did not write | Left for a person to merge |
 
+A run does not stop after one pass. While a repo has a PR on its way in, the
+run looks at that PR every 30 seconds, and when it has merged the repo gets
+its next pass. The run ends when no repo is waiting on anything. Two limits
+keep it from running on: a PR that has not merged within 15 minutes drops
+its repo from that run (it is listed as stalled and picked up by the next
+one), and after 45 minutes a run starts nothing new. A dry run is always a
+single pass.
+
 Details that decide the edge cases:
 
 - Only a repo's `required_status_checks` count. A failing optional check
