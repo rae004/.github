@@ -347,7 +347,7 @@ matters.
 ## Dependency sweep
 
 `.github/workflows/dep-sweep.yml` works through every open Dependabot PR in
-`repos.txt`, every two hours. No repo carries a workflow for it. The rules
+`repos.txt`, every 15 minutes. No repo carries a workflow for it. The rules
 are in `scripts/dep_sweep.py`, and each run's summary lists every PR with
 what was done and why.
 
