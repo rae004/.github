@@ -6,7 +6,8 @@
     python3 scripts/dep_sweep.py context <repo> <number> <dir>
     python3 scripts/dep_sweep.py apply <repo> <number> <target> <verdict.json>
 
-`triage` needs no model. Per PR it does one of:
+`triage` needs no model. It keeps going until no PR is on its way in (see
+`drain`). Per PR it does one of:
 
     merge    patch/minor bump, checks green, up to date: squash-merge
     rebase   behind or conflicted: `@dependabot rebase`, one PR per repo at a
@@ -30,6 +31,8 @@ import os
 import re
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -46,6 +49,10 @@ HOLD_LABEL = "deps-hold"
 REVIEWING_LABEL = "deps-reviewing"
 REBASE_COMMENT = "@dependabot rebase"
 REBASE_RETRY = timedelta(hours=24)
+# A run keeps going while PRs are on their way in (see `drain`). Seconds.
+POLL = 30  # between looks at a PR that is in flight
+PR_WAIT = 15 * 60  # how long one PR may take to merge before its repo is dropped
+RUN_LIMIT = 45 * 60  # after this the run starts nothing new
 PR_FIELDS = (
     "number,title,body,url,headRefName,headRefOid,isDraft,labels,mergeStateStatus,"
     "statusCheckRollup,commits,comments,autoMergeRequest"
@@ -252,6 +259,20 @@ def plan(
     return out
 
 
+def in_flight(rows: list[tuple[dict[str, Any], str, str]]) -> int | None:
+    """The number of the PR a repo is waiting on after a pass, or None.
+
+    That is the PR just asked to rebase; failing that, one from an earlier
+    run with auto-merge on and checks still running; failing that, the one
+    just merged (the merge may take a moment to land).
+    """
+    for wanted in ("rebase", "wait", "merge"):
+        for pr, state, _ in rows:
+            if state == wanted and (state != "wait" or pr.get("autoMergeRequest")):
+                return pr["number"]
+    return None
+
+
 def read_verdict(text: str, checks: str, changed: list[str]) -> tuple[str, str]:
     """(action, reason) from Claude's verdict file, downgraded to `flag`
     whenever it is unusable or asks for something the sweep will not do."""
@@ -325,6 +346,12 @@ def view_pr(repo: str, number: str) -> dict[str, Any]:
     return json.loads(sh("gh", "pr", "view", number, "--repo", repo, "--json", PR_FIELDS))
 
 
+def pr_is_open(repo: str, number: int) -> bool:
+    """A cheap look at one PR, for polling: `open_prs` is a heavy query."""
+    out = sh("gh", "pr", "view", str(number), "--repo", repo, "--json", "state", "--jq", ".state")
+    return out.strip() == "OPEN"
+
+
 def enable_auto_merge(repo: str, number: int) -> None:
     sh("gh", "pr", "merge", str(number), "--repo", repo, "--auto", "--squash")
 
@@ -371,50 +398,121 @@ def summarize(text: str) -> None:
 # --- Commands --------------------------------------------------------------
 
 
-def triage() -> int:
+def sweep_repo(
+    repo: str, matrix: list[dict[str, Any]], slots: int, dry: bool
+) -> tuple[int | None, int]:
+    """One pass over one repo: report it, act, and add Claude's PRs to `matrix`.
+
+    Returns (the PR the repo is now waiting on, how many actions failed).
+    A dry run changes nothing and so never waits on anything.
+    """
+    try:
+        rows = plan(open_prs(repo), datetime.now(UTC), slots - len(matrix), required_checks(repo))
+    except RuntimeError as e:
+        summarize(f"\n**{repo}**: FAILED to list PRs: {e}")
+        return None, 1
+    if not rows:
+        return None, 0
+    failed = 0
+    done = []
+    summarize(f"\n**{repo}**\n\n| PR | Action | Why |\n|---|---|---|")
+    for pr, state, reason in rows:
+        n = pr["number"]
+        try:
+            if state == "merge" and not dry:
+                enable_auto_merge(repo, n)
+            elif state == "rebase" and not dry:
+                comment(repo, n, REBASE_COMMENT)
+                if bump_level(pr) in ("patch", "minor"):
+                    enable_auto_merge(repo, n)
+            elif state == "agent":
+                if not dry:
+                    add_label(repo, n, REVIEWING_LABEL, "Sent to Claude by the sweep")
+                matrix.append(
+                    {
+                        "key": f"{repo.split('/')[-1]}-{n}",
+                        "repo": repo,
+                        "number": n,
+                        "head_ref": pr["headRefName"],
+                        "head_sha": pr["headRefOid"],
+                        "reason": reason,
+                    }
+                )
+        except RuntimeError as e:
+            state, reason = "FAILED", str(e)
+            failed += 1
+        done.append((pr, state, reason))
+        title = pr["title"].replace("|", "\\|")
+        summarize(f"| [#{n}]({pr['url']}) {title} | {state} | {reason} |")
+    return (None if dry else in_flight(done)), failed
+
+
+def drain(
+    repos: list[str],
+    sweep: Callable[[str], tuple[int | None, int]],
+    is_open: Callable[[str, int], bool],
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Sweep every repo, then keep going until nothing is on its way in.
+
+    Each repo moves one PR at a time, so after a pass a repo is waiting on
+    one PR. Only those repos are looked at again, every POLL seconds; when a
+    repo's PR is no longer open, that repo gets its next pass. Two limits end
+    it: a PR that has not merged within PR_WAIT drops its repo from this
+    run, and after RUN_LIMIT no new pass is started. Returns the number of
+    failed actions.
+    """
+    start = clock()
+    failed = 0
+    waiting: dict[str, tuple[int, float]] = {}  # repo -> (PR, when its wait began)
+    for repo in repos:
+        number, errors = sweep(repo)
+        failed += errors
+        if number is not None:
+            waiting[repo] = (number, clock())
+    while waiting and clock() - start < RUN_LIMIT:
+        sleep(POLL)
+        for repo, (number, since) in list(waiting.items()):
+            try:
+                still_open = is_open(repo, number)
+            except RuntimeError as e:
+                summarize(f"\n**{repo}**: FAILED to check #{number}: {e}")
+                failed += 1
+                del waiting[repo]
+                continue
+            if not still_open:
+                del waiting[repo]
+                number, errors = sweep(repo)
+                failed += errors
+                if number is not None:
+                    waiting[repo] = (number, clock())
+            elif clock() - since > PR_WAIT:
+                del waiting[repo]
+                summarize(
+                    f"\n**{repo}**: stalled. #{number} did not merge within "
+                    f"{PR_WAIT // 60} minutes; left for the next run."
+                )
+    if waiting:
+        left = ", ".join(f"{repo}#{number}" for repo, (number, _) in waiting.items())
+        summarize(f"\nStopped at the {RUN_LIMIT // 60}-minute limit, still waiting on: {left}")
+    return failed
+
+
+def triage(
+    clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep
+) -> int:
     dry = dry_run()
     slots = int(os.environ.get("MAX_AGENT_PRS", "3"))
-    now = datetime.now(UTC)
     matrix: list[dict[str, Any]] = []
-    failed = 0
     summarize("## Dependency sweep" + (" (dry run)" if dry else ""))
-    for repo in fleet_slugs():
-        try:
-            rows = plan(open_prs(repo), now, slots - len(matrix), required_checks(repo))
-        except RuntimeError as e:
-            summarize(f"\n**{repo}**: FAILED to list PRs: {e}")
-            failed += 1
-            continue
-        if not rows:
-            continue
-        summarize(f"\n**{repo}**\n\n| PR | Action | Why |\n|---|---|---|")
-        for pr, state, reason in rows:
-            n = pr["number"]
-            try:
-                if state == "merge" and not dry:
-                    enable_auto_merge(repo, n)
-                elif state == "rebase" and not dry:
-                    comment(repo, n, REBASE_COMMENT)
-                    if bump_level(pr) in ("patch", "minor"):
-                        enable_auto_merge(repo, n)
-                elif state == "agent":
-                    if not dry:
-                        add_label(repo, n, REVIEWING_LABEL, "Sent to Claude by the sweep")
-                    matrix.append(
-                        {
-                            "key": f"{repo.split('/')[-1]}-{n}",
-                            "repo": repo,
-                            "number": n,
-                            "head_ref": pr["headRefName"],
-                            "head_sha": pr["headRefOid"],
-                            "reason": reason,
-                        }
-                    )
-            except RuntimeError as e:
-                state, reason = "FAILED", str(e)
-                failed += 1
-            title = pr["title"].replace("|", "\\|")
-            summarize(f"| [#{n}]({pr['url']}) {title} | {state} | {reason} |")
+    failed = drain(
+        fleet_slugs(),
+        lambda repo: sweep_repo(repo, matrix, slots, dry),
+        pr_is_open,
+        clock,
+        sleep,
+    )
     if dry:
         matrix = []  # a dry run never starts Claude
     emit("matrix", json.dumps(matrix))
