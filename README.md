@@ -125,19 +125,22 @@ all of them.
 
 ### Tokens
 
-One secret is needed: `FLEET_ADMIN_TOKEN`, set on this repo. It is a
-fine-grained personal access token with **Administration: read** on all
-repositories, used by the weekly drift audit. It expires and must be
-renewed by hand; once expired, the audit reports errors or `skipped` instead
-of real results.
+Three secrets are set on this repo. All three expire and are renewed by
+hand.
+
+| Secret | What it is | Used by |
+|---|---|---|
+| `FLEET_ADMIN_TOKEN` | Fine-grained personal access token, **Administration: read** on all repositories | The weekly drift audit. Once expired, the audit reports errors or `skipped` instead of real results |
+| `FLEET_SWEEP_TOKEN` | Fine-grained personal access token on all repositories: **Contents**, **Pull requests**, **Issues** and **Workflows** read and write; **Actions** and **Commit statuses** read | The [dependency sweep](#dependency-sweep): merging, commenting, labelling, pushing fixes |
+| `CLAUDE_CODE_OAUTH_TOKEN` | A Claude subscription token from `claude setup-token`, valid one year | The dependency sweep's reviews, which count against that subscription's usage |
 
 Releases and title checks need no token of their own; they run on each
 repo's built-in `GITHUB_TOKEN`.
 
-The token's repository access is set to all repositories, so a newly
-onboarded repo is covered with no change. If that is ever narrowed to
-selected repositories, each new repo must be added to it, or the audit
-reports that repo as `skipped`.
+Both personal access tokens have repository access set to all repositories,
+so a newly onboarded repo is covered with no change. If that is ever
+narrowed to selected repositories, each new repo must be added, or the audit
+reports that repo as `skipped` and the sweep fails to list its PRs.
 
 ## Checks on this repo
 
@@ -340,6 +343,79 @@ something. Each alert gets one of three outcomes:
 
 Do not leave alerts open and ignored: a pile of them hides the one that
 matters.
+
+## Dependency sweep
+
+`.github/workflows/dep-sweep.yml` works through every open Dependabot PR in
+`repos.txt`, every two hours. No repo carries a workflow for it. The rules
+are in `scripts/dep_sweep.py`, and each run's summary lists every PR with
+what was done and why.
+
+Most PRs need no judgement and are handled by the script alone:
+
+| A PR that is | Gets |
+|---|---|
+| A patch or minor bump, required checks green, up to date | Squash-merged |
+| Behind `main`, or in conflict | `@dependabot rebase`, and auto-merge so it merges itself once green |
+| Still running checks | Left for the next sweep |
+| Failing its checks, or a major bump | A review by Claude (below) |
+| Labelled `deps-hold` | Left alone until the label is removed |
+| Carrying a commit Dependabot did not write | Left for a person to merge |
+
+Details that decide the edge cases:
+
+- Only a repo's `required_status_checks` count. A failing optional check
+  does not hold a merge.
+- "Major" is stricter than semver: a minor step below 1.0 and a minor step
+  of a Docker tag (`python:3.12` to `3.15`) are both treated as major.
+- Each repo moves one PR at a time. Every merge puts the other PRs behind,
+  so rebasing them all at once would only re-run CI for nothing.
+- A PR with failing checks waits while another PR in its repo is merging.
+  A failure they all share (a new advisory failing the audit job) is often
+  fixed by one of them, and the rest are judged again after their rebase.
+- Dependabot applies each repo's `cooldown` before it opens a PR, so the
+  sweep does not check release dates again.
+
+### Reviews by Claude
+
+At most three PRs per sweep go to Claude, through the
+[Claude Code GitHub Action](https://code.claude.com/docs/en/github-actions).
+Claude reads the PR, its diff, the failed CI logs and the repo's code, and
+returns one of:
+
+| Verdict | What the sweep does |
+|---|---|
+| `merge` | Turns on auto-merge and comments why. Refused unless the required checks are green |
+| `fix` | Pushes Claude's change to the PR branch and comments what changed. The sweep never merges that PR afterwards: you do, once CI is green |
+| `flag` | Adds `deps-hold` and comments why the bump should not be taken |
+
+Claude gets one attempt per PR. Whatever it decides, the PR then waits for
+either GitHub's auto-merge or you, so a sweep never loops on the same PR.
+When Dependabot replaces a flagged PR with a newer version, the new PR has
+no label and is looked at afresh.
+
+What Claude reads is third-party text: release notes, logs and the bumped
+code can all contain instructions aimed at it. So:
+
+- Claude has file tools only: no shell, no network and no GitHub token. It
+  cannot run the dependency it is reviewing.
+- The write token is used on a second machine that runs only this repo's
+  script, which checks the verdict before acting: an unknown verdict
+  becomes a flag, a change under `.github/` is refused, and `@mentions` in
+  Claude's text are disarmed so it cannot give Dependabot commands.
+- If a review fails, for instance because the subscription's usage limit
+  is reached, the PR is untouched and the next sweep tries again.
+
+Because Claude cannot run commands, it cannot regenerate a lockfile. A bump
+that needs one is flagged.
+
+To see what a sweep would do without changing anything, start the workflow
+from the Actions tab with **dry_run** ticked, or run it locally with your
+own login:
+
+```
+DRY_RUN=true python3 scripts/dep_sweep.py triage
+```
 
 ## Issue templates
 
