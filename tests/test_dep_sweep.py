@@ -14,6 +14,7 @@ import dep_sweep  # noqa: E402
 from dep_sweep import (  # noqa: E402
     CHECKS_RUNNING,
     HOLD_LABEL,
+    IGNORED,
     POLL,
     PR_WAIT,
     REBASE_COMMENT,
@@ -178,6 +179,18 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.state(statusCheckRollup=[]), "wait")
         self.assertEqual(self.state(isDraft=True), "wait")
 
+    def test_a_rebase_dependabot_has_not_answered_gets_its_own_reason(self):
+        # NOW is 12:00 and the PR's last commit is 08:00.
+        old = [{"body": REBASE_COMMENT, "createdAt": "2026-12-07T11:40:00Z"}]
+        fresh = [{"body": REBASE_COMMENT, "createdAt": "2026-12-07T11:55:00Z"}]
+        self.assertEqual(
+            classify(pr(mergeStateStatus="BEHIND", comments=old), NOW), ("wait", IGNORED)
+        )
+        self.assertEqual(
+            classify(pr(mergeStateStatus="BEHIND", comments=fresh), NOW),
+            ("wait", "rebase requested"),
+        )
+
     def test_running_checks_and_an_unknown_merge_state_have_their_own_reasons(self):
         running = pr(statusCheckRollup=[check(status="QUEUED")])
         self.assertEqual(classify(running, NOW), ("wait", CHECKS_RUNNING))
@@ -212,6 +225,28 @@ class Plan(unittest.TestCase):
             autoMergeRequest={"mergeMethod": "SQUASH"},
         )
         self.assertEqual(self.states([flying, pr(2, mergeStateStatus="BEHIND")]), ["wait", "wait"])
+
+    def test_an_unanswered_rebase_does_not_hold_up_the_next_pr(self):
+        old = [{"body": REBASE_COMMENT, "createdAt": "2026-12-07T11:40:00Z"}]
+        ignored = pr(
+            1,
+            mergeStateStatus="BEHIND",
+            comments=old,
+            autoMergeRequest={"mergeMethod": "SQUASH"},
+        )
+        self.assertEqual(
+            self.states([ignored, pr(2, mergeStateStatus="BEHIND")]), ["wait", "rebase"]
+        )
+
+    def test_a_fresh_rebase_request_still_holds_the_queue(self):
+        fresh = [{"body": REBASE_COMMENT, "createdAt": "2026-12-07T11:55:00Z"}]
+        asked = pr(
+            1,
+            mergeStateStatus="BEHIND",
+            comments=fresh,
+            autoMergeRequest={"mergeMethod": "SQUASH"},
+        )
+        self.assertEqual(self.states([asked, pr(2, mergeStateStatus="BEHIND")]), ["wait", "wait"])
 
     def test_failing_prs_wait_while_another_is_merging(self):
         self.assertEqual(self.states([pr(1, **FAILING), pr(2)]), ["wait", "merge"])
@@ -261,6 +296,11 @@ class InFlight(unittest.TestCase):
     def test_other_waits_do_not_hold_a_repo(self):
         rows = [(pr(1), "wait", "draft"), (pr(2), "wait", "no checks reported")]
         self.assertIsNone(in_flight(rows))
+
+    def test_a_pr_dependabot_is_not_answering_is_not_waited_on(self):
+        ignored = pr(1, autoMergeRequest={"mergeMethod": "SQUASH"})
+        self.assertIsNone(in_flight([(ignored, "wait", IGNORED)]))
+        self.assertEqual(in_flight([(ignored, "wait", IGNORED), (pr(2), "rebase", "")]), 2)
 
     def test_a_rebase_still_comes_before_running_checks(self):
         rows = [(pr(1), "wait", CHECKS_RUNNING), (pr(2), "rebase", "")]
@@ -365,11 +405,23 @@ class Drain(unittest.TestCase):
         self.run_drain(["a", "b"], {"a": [1], "b": []})
         self.assertEqual(self.sweeps, ["a", "b", "a"])
 
-    def test_a_pr_that_does_not_merge_drops_its_repo(self):
-        self.run_drain(["a", "b"], {"a": [1, 2], "b": [7]}, merges_after=float("inf"))
-        self.assertEqual(self.sweeps, ["a", "b"])  # no second pass for either
+    def test_a_stalled_pr_gets_one_more_pass_and_then_its_repo_is_dropped(self):
+        self.run_drain(["a"], {"a": [1]}, merges_after=float("inf"))
+        self.assertEqual(self.sweeps, ["a", "a"])  # the second pass finds nothing new
         self.assertLessEqual(self.now, PR_WAIT + 2 * POLL)
+        self.assertEqual(sum("stalled" in line for line in self.said), 1)
+
+    def test_the_run_carries_on_when_that_pass_names_a_different_pr(self):
+        self.run_drain(["a"], {"a": [1, 2]}, merges_after=float("inf"))
+        # #1 stalls, the extra pass names #2, #2 stalls, the last pass names nothing.
+        self.assertEqual(self.sweeps, ["a", "a", "a"])
+        self.assertLessEqual(self.now, 2 * PR_WAIT + 4 * POLL)
         self.assertEqual(sum("stalled" in line for line in self.said), 2)
+
+    def test_a_stall_in_one_repo_does_not_stop_another(self):
+        self.run_drain(["a", "b"], {"a": [1], "b": [7, 8]}, merges_after=float("inf"))
+        self.assertEqual(self.sweeps.count("a"), 2)
+        self.assertEqual(self.sweeps.count("b"), 3)
 
     def test_a_pass_that_waits_on_the_same_pr_again_does_not_restart_its_clock(self):
         # Never busy, and every pass names PR 1 again: only the 15 minutes end it.

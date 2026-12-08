@@ -54,6 +54,8 @@ REBASE_RETRY = timedelta(hours=24)
 # keeps a repo open for them (see `in_flight`).
 CHECKS_RUNNING = "checks running"
 UNSETTLED = "GitHub has not worked out yet whether it can merge"
+# A wait that does NOT hold its repo: see `rebase_ignored`.
+IGNORED = "Dependabot has not answered the rebase request"
 # A run keeps going while PRs are on their way in (see `drain`). Seconds.
 POLL = 30  # between looks at a PR that is in flight
 PR_WAIT = 15 * 60  # how long one PR may take to merge before its repo is dropped
@@ -174,8 +176,8 @@ def _time(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
-def rebase_pending(pr: dict[str, Any], now: datetime) -> bool:
-    """True when a rebase was asked for after the last commit, under a day ago."""
+def rebase_asked(pr: dict[str, Any]) -> datetime | None:
+    """When a rebase was last asked for, if nothing has been pushed since."""
     asked = [
         _time(c["createdAt"])
         for c in pr.get("comments", [])
@@ -183,9 +185,25 @@ def rebase_pending(pr: dict[str, Any], now: datetime) -> bool:
     ]
     pushed = [_time(c["committedDate"]) for c in pr.get("commits", [])]
     if not asked:
-        return False
+        return None
     last = max(asked)
-    return (not pushed or last > max(pushed)) and now - last < REBASE_RETRY
+    return last if not pushed or last > max(pushed) else None
+
+
+def rebase_pending(pr: dict[str, Any], now: datetime) -> bool:
+    """True when a rebase was asked for after the last commit, under a day ago."""
+    asked = rebase_asked(pr)
+    return asked is not None and now - asked < REBASE_RETRY
+
+
+def rebase_ignored(pr: dict[str, Any], now: datetime) -> bool:
+    """True when a pending rebase request has gone PR_WAIT without an answer.
+
+    Dependabot sometimes does not act on a request. The PR is asked again
+    after REBASE_RETRY; until then it must not hold up its repo's queue.
+    """
+    asked = rebase_asked(pr)
+    return asked is not None and timedelta(seconds=PR_WAIT) < now - asked < REBASE_RETRY
 
 
 def classify(
@@ -207,7 +225,7 @@ def classify(
     approved = level in ("patch", "minor") or bool(pr.get("autoMergeRequest"))
     if merge_state in ("BEHIND", "DIRTY") and (approved or checks == "failing"):
         if rebase_pending(pr, now):
-            return "wait", "rebase requested"
+            return "wait", IGNORED if rebase_ignored(pr, now) else "rebase requested"
         return "rebase", "conflicts with main" if merge_state == "DIRTY" else "behind main"
     if merge_state == "UNKNOWN":
         return "wait", UNSETTLED
@@ -242,7 +260,10 @@ def plan(
     `agent_slots` caps the Claude runs.
     """
     rows = [(pr, *classify(pr, now, required)) for pr in sorted(prs, key=lambda p: p["number"])]
-    in_flight = any(state == "wait" and pr.get("autoMergeRequest") for pr, state, _ in rows)
+    in_flight = any(
+        state == "wait" and pr.get("autoMergeRequest") and reason != IGNORED
+        for pr, state, reason in rows
+    )
     moving = in_flight or any(state in ("merge", "rebase") for _, state, _ in rows)
     out = []
     merged = False
@@ -278,7 +299,9 @@ def in_flight(rows: list[tuple[dict[str, Any], str, str]]) -> int | None:
     checks were still running.
     """
     for wanted in ("rebase", "wait", "merge"):
-        for pr, state, _ in rows:
+        for pr, state, reason in rows:
+            if reason == IGNORED:
+                continue  # Dependabot is not answering: nothing to wait for
             if state == wanted and (state != "wait" or pr.get("autoMergeRequest")):
                 return pr["number"]
     for pr, state, reason in rows:
@@ -499,8 +522,9 @@ def drain(
     Each repo moves one PR at a time, so after a pass a repo is waiting on
     one PR. Only those repos are looked at again, every POLL seconds; when a
     repo's PR is no longer busy (see `busy`), that repo gets its next pass.
-    Two limits end it: a PR that is still being waited on after PR_WAIT
-    drops its repo from this run, and after RUN_LIMIT no new pass is
+    Two limits end it. A PR still being waited on after PR_WAIT is given
+    up on: its repo gets one more pass, and is dropped from this run unless
+    that pass finds a different PR to move. After RUN_LIMIT no new pass is
     started. Returns the number of failed actions.
     """
     start = clock()
@@ -521,10 +545,12 @@ def drain(
                 failed += 1
                 del waiting[repo]
                 continue
+            swept = False
             if not still_busy:
                 waited_on = number
                 number, errors = sweep(repo)
                 failed += errors
+                swept = True
                 if number is None:
                     del waiting[repo]
                     continue
@@ -536,8 +562,17 @@ def drain(
                 del waiting[repo]
                 summarize(
                     f"\n**{repo}**: stalled. #{number} was still not done after "
-                    f"{PR_WAIT // 60} minutes; left for the next run."
+                    f"{PR_WAIT // 60} minutes; the run stops waiting for it."
                 )
+                if swept:
+                    continue  # a pass just now named this same PR again
+                # One more pass: by now a rebase Dependabot ignored no longer
+                # holds the repo, so its next PR can move.
+                waited_on = number
+                number, errors = sweep(repo)
+                failed += errors
+                if number is not None and number != waited_on:
+                    waiting[repo] = (number, clock())
     if waiting:
         left = ", ".join(f"{repo}#{number}" for repo, (number, _) in waiting.items())
         summarize(f"\nStopped at the {RUN_LIMIT // 60}-minute limit, still waiting on: {left}")
