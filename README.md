@@ -369,9 +369,14 @@ itself: auto-merge is on, its checks are running, or GitHub has not yet
 worked out whether it can merge. When that is no longer true the repo gets
 its next pass. The run ends when no repo is waiting on anything. Two limits
 keep it from running on: a PR that is still being waited on after 15
-minutes drops its repo from that run (it is listed as stalled and picked up
-by the next one), and after 45 minutes a run starts nothing new. A dry run
-is always a single pass.
+minutes is listed as stalled and no longer waited for, and after 45 minutes
+a run starts nothing new. A dry run is always a single pass.
+
+Dependabot sometimes does not act on a rebase request. A request with no
+answer after 15 minutes stops holding its repo: the run, and every later
+one, moves on to that repo's next PR. The unanswered PR keeps auto-merge on,
+so it still merges if Dependabot rebases it later, and it is asked again
+after 24 hours.
 
 Details that decide the edge cases:
 
