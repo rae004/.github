@@ -3,14 +3,13 @@
 import json
 import sys
 import unittest
+import unittest.mock as mock
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import dep_sweep  # noqa: E402
 from dep_sweep import (  # noqa: E402
     CHECKS_RUNNING,
     HOLD_LABEL,
@@ -30,7 +29,9 @@ from dep_sweep import (  # noqa: E402
     in_flight,
     plan,
     read_verdict,
+    required_checks,
     strip_lockfiles,
+    triage,
     version_level,
 )
 
@@ -351,11 +352,11 @@ class Busy(unittest.TestCase):
 class RequiredChecks(unittest.TestCase):
     def test_a_repo_is_read_once_per_run(self):
         settings = {"required_status_checks": ["lint"]}
-        dep_sweep.required_checks.cache_clear()
-        self.addCleanup(dep_sweep.required_checks.cache_clear)
-        with mock.patch.object(dep_sweep, "fetch_settings", return_value=settings) as fetch:
-            self.assertEqual(dep_sweep.required_checks("o/r"), ["lint"])
-            self.assertEqual(dep_sweep.required_checks("o/r"), ["lint"])
+        required_checks.cache_clear()
+        self.addCleanup(required_checks.cache_clear)
+        with mock.patch("dep_sweep.fetch_settings", return_value=settings) as fetch:
+            self.assertEqual(required_checks("o/r"), ["lint"])
+            self.assertEqual(required_checks("o/r"), ["lint"])
         fetch.assert_called_once()
 
 
@@ -366,7 +367,7 @@ class Drain(unittest.TestCase):
         self.now = 0.0
         self.sweeps: list[str] = []
         self.said: list[str] = []
-        patcher = mock.patch.object(dep_sweep, "summarize", self.said.append)
+        patcher = mock.patch("dep_sweep.summarize", self.said.append)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -440,14 +441,14 @@ class Drain(unittest.TestCase):
         sleep = mock.Mock()
         with (
             mock.patch.dict("os.environ", {"DRY_RUN": "true"}, clear=False),
-            mock.patch.object(dep_sweep, "fleet_slugs", return_value=["o/r"]),
-            mock.patch.object(dep_sweep, "open_prs", return_value=[pr(1), pr(2)]) as listed,
-            mock.patch.object(dep_sweep, "required_checks", return_value=[]),
-            mock.patch.object(dep_sweep, "enable_auto_merge") as merge,
-            mock.patch.object(dep_sweep, "comment") as comment,
-            mock.patch.object(dep_sweep, "emit"),
+            mock.patch("dep_sweep.fleet_slugs", return_value=["o/r"]),
+            mock.patch("dep_sweep.open_prs", return_value=[pr(1), pr(2)]) as listed,
+            mock.patch("dep_sweep.required_checks", return_value=[]),
+            mock.patch("dep_sweep.enable_auto_merge") as merge,
+            mock.patch("dep_sweep.comment") as comment,
+            mock.patch("dep_sweep.emit"),
         ):
-            self.assertEqual(dep_sweep.triage(sleep=sleep), 0)
+            self.assertEqual(triage(sleep=sleep), 0)
         listed.assert_called_once()
         sleep.assert_not_called()
         merge.assert_not_called()
