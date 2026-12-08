@@ -12,13 +12,16 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import dep_sweep  # noqa: E402
 from dep_sweep import (  # noqa: E402
+    CHECKS_RUNNING,
     HOLD_LABEL,
     POLL,
     PR_WAIT,
     REBASE_COMMENT,
     REVIEWING_LABEL,
     RUN_LIMIT,
+    UNSETTLED,
     bump_level,
+    busy,
     checks_state,
     classify,
     defang,
@@ -175,6 +178,11 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.state(statusCheckRollup=[]), "wait")
         self.assertEqual(self.state(isDraft=True), "wait")
 
+    def test_running_checks_and_an_unknown_merge_state_have_their_own_reasons(self):
+        running = pr(statusCheckRollup=[check(status="QUEUED")])
+        self.assertEqual(classify(running, NOW), ("wait", CHECKS_RUNNING))
+        self.assertEqual(classify(pr(mergeStateStatus="UNKNOWN"), NOW), ("wait", UNSETTLED))
+
     def test_hold_label_is_left_alone(self):
         self.assertEqual(self.state(labels=[{"name": HOLD_LABEL}]), "hold")
 
@@ -239,6 +247,77 @@ class InFlight(unittest.TestCase):
         rows = [(pr(1), "wait", ""), (pr(2), "hold", ""), (pr(3), "agent", "")]
         self.assertIsNone(in_flight(rows))
 
+    def test_a_pr_only_running_its_checks_is_waited_on(self):
+        rows = [
+            (pr(1), "hold", ""),
+            (pr(2), "wait", CHECKS_RUNNING),
+            (pr(3), "wait", CHECKS_RUNNING),
+        ]
+        self.assertEqual(in_flight(rows), 2)
+
+    def test_a_pr_github_has_not_settled_is_waited_on(self):
+        self.assertEqual(in_flight([(pr(5), "wait", UNSETTLED)]), 5)
+
+    def test_other_waits_do_not_hold_a_repo(self):
+        rows = [(pr(1), "wait", "draft"), (pr(2), "wait", "no checks reported")]
+        self.assertIsNone(in_flight(rows))
+
+    def test_a_rebase_still_comes_before_running_checks(self):
+        rows = [(pr(1), "wait", CHECKS_RUNNING), (pr(2), "rebase", "")]
+        self.assertEqual(in_flight(rows), 2)
+
+
+class Busy(unittest.TestCase):
+    def view(self, **over):
+        base = {
+            "state": "OPEN",
+            "autoMergeRequest": None,
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [check()],
+        }
+        return {**base, **over}
+
+    def test_a_merged_or_closed_pr_is_done(self):
+        self.assertFalse(busy(self.view(state="MERGED")))
+        self.assertFalse(busy(self.view(state="CLOSED")))
+
+    def test_running_checks_are_waited_for(self):
+        self.assertTrue(busy(self.view(statusCheckRollup=[check(status="IN_PROGRESS")])))
+
+    def test_an_unknown_merge_state_is_waited_for(self):
+        self.assertTrue(busy(self.view(mergeStateStatus="UNKNOWN")))
+
+    def test_auto_merge_is_waited_for_whether_green_or_behind(self):
+        on = {"mergeMethod": "SQUASH"}
+        self.assertTrue(busy(self.view(autoMergeRequest=on)))
+        self.assertTrue(busy(self.view(autoMergeRequest=on, mergeStateStatus="BEHIND")))
+
+    def test_green_without_auto_merge_is_ready_for_its_next_pass(self):
+        self.assertFalse(busy(self.view()))
+
+    def test_failed_checks_end_the_wait_even_with_auto_merge_on(self):
+        failed = self.view(
+            autoMergeRequest={"mergeMethod": "SQUASH"},
+            statusCheckRollup=[check(conclusion="FAILURE")],
+        )
+        self.assertFalse(busy(failed))
+
+    def test_only_required_checks_count(self):
+        noisy = self.view(statusCheckRollup=[check("lint"), check("extra", status="QUEUED")])
+        self.assertTrue(busy(noisy))
+        self.assertFalse(busy(noisy, ["lint"]))
+
+
+class RequiredChecks(unittest.TestCase):
+    def test_a_repo_is_read_once_per_run(self):
+        settings = {"required_status_checks": ["lint"]}
+        dep_sweep.required_checks.cache_clear()
+        self.addCleanup(dep_sweep.required_checks.cache_clear)
+        with mock.patch.object(dep_sweep, "fetch_settings", return_value=settings) as fetch:
+            self.assertEqual(dep_sweep.required_checks("o/r"), ["lint"])
+            self.assertEqual(dep_sweep.required_checks("o/r"), ["lint"])
+        fetch.assert_called_once()
+
 
 class Drain(unittest.TestCase):
     """`drain` with a fake clock: each sleep moves time forward, nothing waits."""
@@ -291,6 +370,12 @@ class Drain(unittest.TestCase):
         self.assertEqual(self.sweeps, ["a", "b"])  # no second pass for either
         self.assertLessEqual(self.now, PR_WAIT + 2 * POLL)
         self.assertEqual(sum("stalled" in line for line in self.said), 2)
+
+    def test_a_pass_that_waits_on_the_same_pr_again_does_not_restart_its_clock(self):
+        # Never busy, and every pass names PR 1 again: only the 15 minutes end it.
+        drain(["a"], lambda repo: (1, 0), lambda repo, number: False, lambda: self.now, self.sleep)
+        self.assertLessEqual(self.now, PR_WAIT + 2 * POLL)
+        self.assertEqual(sum("stalled" in line for line in self.said), 1)
 
     def test_starts_nothing_new_after_the_run_limit(self):
         endless = {"a": list(range(1, 10_000))}
