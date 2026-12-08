@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from dep_sweep import (  # noqa: E402
     HOLD_LABEL,
     REBASE_COMMENT,
+    REVIEWING_LABEL,
     bump_level,
     checks_state,
     classify,
@@ -168,6 +169,9 @@ class Classify(unittest.TestCase):
 
     def test_hold_label_is_left_alone(self):
         self.assertEqual(self.state(labels=[{"name": HOLD_LABEL}]), "hold")
+
+    def test_a_pr_sent_to_claude_is_not_sent_again(self):
+        self.assertEqual(self.state(**MAJOR, labels=[{"name": REVIEWING_LABEL}]), "hold")
 
     def test_a_commit_by_anyone_else_is_never_merged(self):
         commits = [{"authors": [BOT]}, {"authors": [{"login": "github-actions[bot]"}]}]

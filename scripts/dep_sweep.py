@@ -14,6 +14,7 @@
     agent    checks failing, or a major bump: hand to Claude (dep-sweep.yml)
     wait     checks running, or queued behind another PR
     hold     carries the `deps-hold` label: flagged earlier, left alone
+             (or `deps-reviewing`: sent to Claude, verdict not yet applied)
     review   has a commit Dependabot did not write: a person merges it
 
 `context` writes what Claude reads; `apply` carries out Claude's verdict
@@ -39,6 +40,10 @@ from fleet_settings import SettingsError, fetch_settings, fleet_slugs, validate 
 from repo_settings import ApiError  # noqa: E402
 
 HOLD_LABEL = "deps-hold"
+# Put on a PR as it is handed to Claude and taken off when the verdict has
+# been carried out. If the review or the apply job fails, the label stays and
+# the PR is not sent again: a broken run must not be repeated every sweep.
+REVIEWING_LABEL = "deps-reviewing"
 REBASE_COMMENT = "@dependabot rebase"
 REBASE_RETRY = timedelta(hours=24)
 PR_FIELDS = (
@@ -179,6 +184,8 @@ def classify(
         return "wait", "draft"
     if any(label["name"] == HOLD_LABEL for label in pr.get("labels", [])):
         return "hold", f"flagged; remove `{HOLD_LABEL}` to retry"
+    if any(label["name"] == REVIEWING_LABEL for label in pr.get("labels", [])):
+        return "hold", f"sent to Claude, no verdict applied; remove `{REVIEWING_LABEL}` to retry"
     if foreign_commits(pr):
         return "review", "has a commit Dependabot did not write"
     level = bump_level(pr)
@@ -329,6 +336,21 @@ def disable_auto_merge(repo: str, number: int) -> None:
         pass  # it was not on
 
 
+def add_label(repo: str, number: int, name: str, description: str) -> None:
+    sh(
+        "gh", "label", "create", name, "--repo", repo, "--force", "--color", "B60205",
+        "--description", description,
+    )  # fmt: skip
+    sh("gh", "pr", "edit", str(number), "--repo", repo, "--add-label", name)
+
+
+def remove_label(repo: str, number: int, name: str) -> None:
+    try:
+        sh("gh", "pr", "edit", str(number), "--repo", repo, "--remove-label", name)
+    except RuntimeError:
+        pass  # it was not on
+
+
 def comment(repo: str, number: int, body: str) -> None:
     sh("gh", "pr", "comment", str(number), "--repo", repo, "--body", body)
 
@@ -376,6 +398,8 @@ def triage() -> int:
                     if bump_level(pr) in ("patch", "minor"):
                         enable_auto_merge(repo, n)
                 elif state == "agent":
+                    if not dry:
+                        add_label(repo, n, REVIEWING_LABEL, "Sent to Claude by the sweep")
                     matrix.append(
                         {
                             "key": f"{repo.split('/')[-1]}-{n}",
@@ -458,6 +482,8 @@ def apply(repo: str, number: str, target: str, verdict_file: str) -> int:
     pr = view_pr(repo, number)
     if pr["headRefOid"] != os.environ["HEAD_SHA"]:
         summarize(f"**{repo}#{n}**: skipped; the PR changed during the review. Next sweep.")
+        if not dry_run():
+            remove_label(repo, n, REVIEWING_LABEL)
         return 0
     checks = checks_state(pr.get("statusCheckRollup") or [], required_checks(repo))
     sh("git", "add", "-A", cwd=target)
@@ -473,6 +499,7 @@ def apply(repo: str, number: str, target: str, verdict_file: str) -> int:
     if action == "merge":
         enable_auto_merge(repo, n)
         comment(repo, n, f"**Dependency sweep: approved.** {reason}")
+        remove_label(repo, n, REVIEWING_LABEL)
         return 0
     # Whatever happens next, a person decides the merge.
     disable_auto_merge(repo, n)
@@ -492,12 +519,9 @@ def apply(repo: str, number: str, target: str, verdict_file: str) -> int:
             f"{reason}\n\nChanged:\n{files}\n\n"
             "The sweep will not merge this PR; merge it yourself once CI is green.",
         )
+        remove_label(repo, n, REVIEWING_LABEL)
         return 0
-    sh(
-        "gh", "label", "create", HOLD_LABEL, "--repo", repo, "--force", "--color", "B60205",
-        "--description", "Dependency bump flagged by the sweep; remove to retry",
-    )  # fmt: skip
-    sh("gh", "pr", "edit", str(n), "--repo", repo, "--add-label", HOLD_LABEL)
+    add_label(repo, n, HOLD_LABEL, "Dependency bump flagged by the sweep; remove to retry")
     comment(
         repo,
         n,
@@ -505,6 +529,7 @@ def apply(repo: str, number: str, target: str, verdict_file: str) -> int:
         f"The sweep skips this PR while it carries `{HOLD_LABEL}`. "
         "Remove the label to have it looked at again.",
     )
+    remove_label(repo, n, REVIEWING_LABEL)
     return 0
 
 

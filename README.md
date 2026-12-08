@@ -359,7 +359,7 @@ Most PRs need no judgement and are handled by the script alone:
 | Behind `main`, or in conflict | `@dependabot rebase`, and auto-merge so it merges itself once green |
 | Still running checks | Left for the next sweep |
 | Failing its checks, or a major bump | A review by Claude (below) |
-| Labelled `deps-hold` | Left alone until the label is removed |
+| Labelled `deps-hold` or `deps-reviewing` | Left alone until the label is removed |
 | Carrying a commit Dependabot did not write | Left for a person to merge |
 
 Details that decide the edge cases:
@@ -389,7 +389,11 @@ returns one of:
 | `fix` | Pushes Claude's change to the PR branch and comments what changed. The sweep never merges that PR afterwards: you do, once CI is green |
 | `flag` | Adds `deps-hold` and comments why the bump should not be taken |
 
-Claude gets one attempt per PR. Whatever it decides, the PR then waits for
+Claude gets one attempt per PR. A PR is labelled `deps-reviewing` as it is
+handed over, and the label comes off when the verdict has been carried out.
+If the review or the step after it fails, the label stays and the PR is not
+sent again, so a broken run cannot repeat and use tokens on every sweep;
+remove the label to retry. Whatever Claude decides, the PR then waits for
 either GitHub's auto-merge or you, so a sweep never loops on the same PR.
 When Dependabot replaces a flagged PR with a newer version, the new PR has
 no label and is looked at afresh.
@@ -404,7 +408,8 @@ code can all contain instructions aimed at it. So:
   becomes a flag, a change under `.github/` is refused, and `@mentions` in
   Claude's text are disarmed so it cannot give Dependabot commands.
 - If a review fails, for instance because the subscription's usage limit
-  is reached, the PR is untouched and the next sweep tries again.
+  is reached, the PR keeps its `deps-reviewing` label and nothing else
+  about it changes.
 
 Because Claude cannot run commands, it cannot regenerate a lockfile. A bump
 that needs one is flagged.
