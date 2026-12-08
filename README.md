@@ -363,12 +363,15 @@ Most PRs need no judgement and are handled by the script alone:
 | Carrying a commit Dependabot did not write | Left for a person to merge |
 
 A run does not stop after one pass. While a repo has a PR on its way in, the
-run looks at that PR every 30 seconds, and when it has merged the repo gets
+run looks at that PR every 30 seconds. A PR is on its way in while it is
+open, its checks have not failed, and something is still due to happen by
+itself: auto-merge is on, its checks are running, or GitHub has not yet
+worked out whether it can merge. When that is no longer true the repo gets
 its next pass. The run ends when no repo is waiting on anything. Two limits
-keep it from running on: a PR that has not merged within 15 minutes drops
-its repo from that run (it is listed as stalled and picked up by the next
-one), and after 45 minutes a run starts nothing new. A dry run is always a
-single pass.
+keep it from running on: a PR that is still being waited on after 15
+minutes drops its repo from that run (it is listed as stalled and picked up
+by the next one), and after 45 minutes a run starts nothing new. A dry run
+is always a single pass.
 
 Details that decide the edge cases:
 

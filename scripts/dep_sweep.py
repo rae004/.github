@@ -26,6 +26,7 @@ through `gh`.
 """
 
 import base64
+import functools
 import json
 import os
 import re
@@ -49,6 +50,10 @@ HOLD_LABEL = "deps-hold"
 REVIEWING_LABEL = "deps-reviewing"
 REBASE_COMMENT = "@dependabot rebase"
 REBASE_RETRY = timedelta(hours=24)
+# The two reasons a PR waits that pass by themselves within minutes. A run
+# keeps a repo open for them (see `in_flight`).
+CHECKS_RUNNING = "checks running"
+UNSETTLED = "GitHub has not worked out yet whether it can merge"
 # A run keeps going while PRs are on their way in (see `drain`). Seconds.
 POLL = 30  # between looks at a PR that is in flight
 PR_WAIT = 15 * 60  # how long one PR may take to merge before its repo is dropped
@@ -204,8 +209,10 @@ def classify(
         if rebase_pending(pr, now):
             return "wait", "rebase requested"
         return "rebase", "conflicts with main" if merge_state == "DIRTY" else "behind main"
-    if checks == "pending" or merge_state == "UNKNOWN":
-        return "wait", "checks running"
+    if merge_state == "UNKNOWN":
+        return "wait", UNSETTLED
+    if checks == "pending":
+        return "wait", CHECKS_RUNNING
     if checks == "none":
         return "wait", "no checks reported"
     if checks == "failing":
@@ -264,13 +271,41 @@ def in_flight(rows: list[tuple[dict[str, Any], str, str]]) -> int | None:
 
     That is the PR just asked to rebase; failing that, one from an earlier
     run with auto-merge on and checks still running; failing that, the one
-    just merged (the merge may take a moment to land).
+    just merged (the merge may take a moment to land); failing that, the
+    first PR that is only running its checks or whose merge state GitHub has
+    not worked out yet. Dependabot rebases a repo's PRs by itself after some
+    merges, and without that last case the run would leave while their
+    checks were still running.
     """
     for wanted in ("rebase", "wait", "merge"):
         for pr, state, _ in rows:
             if state == wanted and (state != "wait" or pr.get("autoMergeRequest")):
                 return pr["number"]
+    for pr, state, reason in rows:
+        if state == "wait" and reason in (CHECKS_RUNNING, UNSETTLED):
+            return pr["number"]
     return None
+
+
+def busy(pr: dict[str, Any], required: list[str] | None = None) -> bool:
+    """Whether a PR a run is waiting on is still worth waiting on.
+
+    It is while it is open, its checks have not failed, and something is
+    still due to happen without the sweep: auto-merge is on, its checks are
+    running, or GitHub has not worked out its merge state. Once it is not,
+    the repo gets its next pass, which merges it, hands it to Claude, or
+    moves on.
+    """
+    if pr.get("state") != "OPEN":
+        return False
+    checks = checks_state(pr.get("statusCheckRollup") or [], required)
+    if checks == "failing":
+        return False
+    return (
+        bool(pr.get("autoMergeRequest"))
+        or checks == "pending"
+        or pr.get("mergeStateStatus") == "UNKNOWN"
+    )
 
 
 def read_verdict(text: str, checks: str, changed: list[str]) -> tuple[str, str]:
@@ -326,8 +361,12 @@ def dry_run() -> bool:
     return os.environ.get("DRY_RUN", "").lower() == "true"
 
 
+@functools.cache
 def required_checks(repo: str) -> list[str]:
-    """The repo's `required_status_checks`, or [] when it lists none."""
+    """The repo's `required_status_checks`, or [] when it lists none.
+
+    Read once per run: a run looks at the same repo many times.
+    """
     try:
         return validate(fetch_settings(repo) or {}).get("required_status_checks", [])
     except (ApiError, SettingsError):
@@ -346,10 +385,11 @@ def view_pr(repo: str, number: str) -> dict[str, Any]:
     return json.loads(sh("gh", "pr", "view", number, "--repo", repo, "--json", PR_FIELDS))
 
 
-def pr_is_open(repo: str, number: int) -> bool:
+def pr_busy(repo: str, number: int) -> bool:
     """A cheap look at one PR, for polling: `open_prs` is a heavy query."""
-    out = sh("gh", "pr", "view", str(number), "--repo", repo, "--json", "state", "--jq", ".state")
-    return out.strip() == "OPEN"
+    fields = "state,autoMergeRequest,mergeStateStatus,statusCheckRollup"
+    out = sh("gh", "pr", "view", str(number), "--repo", repo, "--json", fields)
+    return busy(json.loads(out), required_checks(repo))
 
 
 def enable_auto_merge(repo: str, number: int) -> None:
@@ -450,7 +490,7 @@ def sweep_repo(
 def drain(
     repos: list[str],
     sweep: Callable[[str], tuple[int | None, int]],
-    is_open: Callable[[str, int], bool],
+    is_busy: Callable[[str, int], bool],
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
@@ -458,10 +498,10 @@ def drain(
 
     Each repo moves one PR at a time, so after a pass a repo is waiting on
     one PR. Only those repos are looked at again, every POLL seconds; when a
-    repo's PR is no longer open, that repo gets its next pass. Two limits end
-    it: a PR that has not merged within PR_WAIT drops its repo from this
-    run, and after RUN_LIMIT no new pass is started. Returns the number of
-    failed actions.
+    repo's PR is no longer busy (see `busy`), that repo gets its next pass.
+    Two limits end it: a PR that is still being waited on after PR_WAIT
+    drops its repo from this run, and after RUN_LIMIT no new pass is
+    started. Returns the number of failed actions.
     """
     start = clock()
     failed = 0
@@ -475,22 +515,27 @@ def drain(
         sleep(POLL)
         for repo, (number, since) in list(waiting.items()):
             try:
-                still_open = is_open(repo, number)
+                still_busy = is_busy(repo, number)
             except RuntimeError as e:
                 summarize(f"\n**{repo}**: FAILED to check #{number}: {e}")
                 failed += 1
                 del waiting[repo]
                 continue
-            if not still_open:
-                del waiting[repo]
+            if not still_busy:
+                waited_on = number
                 number, errors = sweep(repo)
                 failed += errors
-                if number is not None:
+                if number is None:
+                    del waiting[repo]
+                    continue
+                if number != waited_on:
                     waiting[repo] = (number, clock())
-            elif clock() - since > PR_WAIT:
+                    continue
+                # The pass is waiting on the same PR again: its clock runs on.
+            if clock() - since > PR_WAIT:
                 del waiting[repo]
                 summarize(
-                    f"\n**{repo}**: stalled. #{number} did not merge within "
+                    f"\n**{repo}**: stalled. #{number} was still not done after "
                     f"{PR_WAIT // 60} minutes; left for the next run."
                 )
     if waiting:
@@ -509,7 +554,7 @@ def triage(
     failed = drain(
         fleet_slugs(),
         lambda repo: sweep_repo(repo, matrix, slots, dry),
-        pr_is_open,
+        pr_busy,
         clock,
         sleep,
     )
