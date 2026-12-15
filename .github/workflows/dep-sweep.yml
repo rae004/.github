@@ -96,7 +96,7 @@ jobs:
       # step fails (the subscription's limit, say), nothing is uploaded and
       # the PR is left untouched for the next sweep.
       - name: Review with Claude
-        uses: anthropics/claude-code-action@4a461cbbb72e467c61b1e47547fc0d7dacece34a # v1.0.288
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
