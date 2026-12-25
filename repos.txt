@@ -11,3 +11,4 @@ rae004/rae-dev-portfolio-2026
 rae004/rae-globe-ui
 rae004/rae-movies
 rae004/dumbo-rumps
+rae004/rae-search
