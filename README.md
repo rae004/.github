@@ -101,8 +101,9 @@ is a working example of every file named here.
 3. **Run `apply` again.** This reads the new `.github/repo-settings.json`,
    makes its checks required, and creates its labels.
 4. **Check it.** `diff` reports "Fleet matches.", and CI, CodeQL and Release
-   have succeeded on the repo's `main`. The first merged PR titled `feat` or
-   `fix` then cuts `v0.1.0`.
+   have succeeded on the repo's `main`. The first release is then `v0.1.0` if
+   the merged PR is titled `feat`, or `v0.0.1` if it is titled `fix` or
+   `perf`.
 
 ### Rulesets
 
